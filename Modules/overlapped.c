@@ -1987,7 +1987,11 @@ typedef struct {
     PyObject_HEAD
     HANDLE iocp;              /* borrowed from the IocpProactor; never
                                * closed by this object */
-    AfdGroup *groups;
+    AfdGroup **groups;        /* individually heap-allocated: growing this
+                               * array may move it, but never moves (or
+                               * invalidates) the AfdGroup structs it
+                               * points to, which SocketState.group also
+                               * points directly to */
     Py_ssize_t ngroups;
     Py_ssize_t groups_cap;
     PyObject *sockets;        /* dict: int(base_socket) -> PyCapsule(state) */
@@ -2040,20 +2044,25 @@ static AfdGroup *
 afdpoller_get_group(AFDPollerObject *self)
 {
     for (Py_ssize_t i = 0; i < self->ngroups; i++) {
-        if (self->groups[i].size < self->group_size) {
-            return &self->groups[i];
+        if (self->groups[i]->size < self->group_size) {
+            return self->groups[i];
         }
     }
     if (self->ngroups == self->groups_cap) {
         Py_ssize_t newcap = self->groups_cap ? self->groups_cap * 2 : 4;
-        AfdGroup *newgroups = PyMem_Realloc(self->groups,
-                                            newcap * sizeof(AfdGroup));
+        AfdGroup **newgroups = PyMem_Realloc(self->groups,
+                                             newcap * sizeof(AfdGroup *));
         if (newgroups == NULL) {
             PyErr_NoMemory();
             return NULL;
         }
         self->groups = newgroups;
         self->groups_cap = newcap;
+    }
+    AfdGroup *group = PyMem_Malloc(sizeof(AfdGroup));
+    if (group == NULL) {
+        PyErr_NoMemory();
+        return NULL;
     }
     HANDLE handle;
     Py_BEGIN_ALLOW_THREADS
@@ -2064,16 +2073,18 @@ afdpoller_get_group(AFDPollerObject *self)
     Py_END_ALLOW_THREADS
     if (handle == INVALID_HANDLE_VALUE) {
         PyErr_SetFromWindowsErr(0);
+        PyMem_Free(group);
         return NULL;
     }
     if (CreateIoCompletionPort(handle, self->iocp, 0, 0) == NULL) {
         PyErr_SetFromWindowsErr(0);
         CloseHandle(handle);
+        PyMem_Free(group);
         return NULL;
     }
-    AfdGroup *group = &self->groups[self->ngroups++];
     group->handle = handle;
     group->size = 0;
+    self->groups[self->ngroups++] = group;
     return group;
 }
 
@@ -2233,7 +2244,8 @@ AFDPoller_dealloc(AFDPollerObject *self)
     Py_CLEAR(self->sockets);
     Py_CLEAR(self->addresses);
     for (Py_ssize_t i = 0; i < self->ngroups; i++) {
-        CloseHandle(self->groups[i].handle);
+        CloseHandle(self->groups[i]->handle);
+        PyMem_Free(self->groups[i]);
     }
     PyMem_Free(self->groups);
     Py_TYPE(self)->tp_free((PyObject *)self);
@@ -2396,10 +2408,15 @@ AFDPoller_flush(AFDPollerObject *self, PyObject *Py_UNUSED(ignored))
     if (result == NULL) {
         return NULL;
     }
-    SocketState *state = self->dirty_head;
-    self->dirty_head = NULL;
-    while (state != NULL) {
-        SocketState *next = state->dirty_next;
+    /* Popped one at a time, rather than detached from self->dirty_head
+     * up front, so that bailing out early below (on an unexpected error)
+     * leaves the rest of the queue intact for the next flush() to retry,
+     * instead of orphaning it -- every state still linked from
+     * self->dirty_head keeps in_dirty set, so afdpoller_mark_dirty()
+     * will not know to re-link it either. */
+    while (self->dirty_head != NULL) {
+        SocketState *state = self->dirty_head;
+        self->dirty_head = state->dirty_next;
         state->in_dirty = 0;
         state->dirty_next = NULL;
         if (afdpoller_submit(self, state, 0) < 0) {
@@ -2430,7 +2447,6 @@ AFDPoller_flush(AFDPollerObject *self, PyObject *Py_UNUSED(ignored))
             }
             Py_DECREF(item);
         }
-        state = next;
     }
     return result;
 }
@@ -2613,7 +2629,7 @@ AFDPoller_group_sizes(AFDPollerObject *self, PyObject *Py_UNUSED(ignored))
         return NULL;
     }
     for (Py_ssize_t i = 0; i < self->ngroups; i++) {
-        PyObject *size = PyLong_FromSsize_t(self->groups[i].size);
+        PyObject *size = PyLong_FromSsize_t(self->groups[i]->size);
         if (size == NULL) {
             Py_DECREF(result);
             return NULL;

@@ -727,7 +727,19 @@ class IocpProactor:
         # sockets whose previous poll just completed, just before waiting
         # on the port, like wepoll's port_update_events().  A socket found
         # to be closed while doing so is reported here too.
-        self._results.extend(self._afd_poller.flush())
+        try:
+            self._results.extend(self._afd_poller.flush())
+        except OSError as exc:
+            # Not a closed socket (flush() reports that without raising):
+            # some other failure, resubmitting one of possibly several
+            # dirty sockets.  Like _update_fd_poll_mask_or_drop(), report
+            # it and keep the loop running rather than letting it escape
+            # from here and bring the whole loop down; whichever sockets
+            # flush() did not get to remain dirty and are retried next time.
+            self._loop.call_exception_handler({
+                'message': 'Error polling for I/O readiness',
+                'exception': exc,
+            })
         if not self._results:
             self._poll(timeout)
         tmp = self._results

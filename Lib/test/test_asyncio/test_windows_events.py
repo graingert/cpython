@@ -868,6 +868,34 @@ class ProactorReadinessTests(WindowsEventsTestCase):
         for a, b in pairs:
             self.loop.remove_reader(a)
 
+    def test_afd_group_array_growth(self):
+        # The pool's own bookkeeping array (distinct from each AFD handle's
+        # pool of polls, which test_afd_handle_pool covers) must itself be
+        # able to grow without invalidating state already handed out from
+        # it: one socket per group forces a new group per registration,
+        # growing past the pool's initial capacity.
+        poller = self.loop._proactor._afd_poller
+        poller.group_size = 1
+        pairs = []
+        for _ in range(12):
+            a, b = socket.socketpair()
+            self.addCleanup(a.close)
+            self.addCleanup(b.close)
+            pairs.append((a, b))
+            self.loop.add_reader(a, lambda: None)
+        test_utils.run_briefly(self.loop)
+        self.assertGreater(len(poller.group_sizes()), 4)
+
+        # Every socket registered before and after the array grew is still
+        # usable: this would otherwise read or write through a stale
+        # pointer into the array's previous (by-then freed) memory.
+        for a, b in pairs:
+            state = self.loop._fd_polls[a.fileno()]
+            poller.poll_state(state.base_socket)
+        for a, b in pairs:
+            self.assertTrue(self.loop.remove_reader(a))
+        self.assertEqual(self.loop._fd_polls, {})
+
     def test_close_loop_with_pending_poll(self):
         a, b = socket.socketpair()
         self.addCleanup(a.close)
