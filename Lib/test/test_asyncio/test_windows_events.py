@@ -885,18 +885,17 @@ class IOCPSelectorTests(BaseSelectorTestCase, unittest.TestCase):
         b.setblocking(False)
         return a, b
 
-    def make_unwritable(self, sock):
-        # Data may still move to the peer's buffer after send() first fails
-        for _ in support.sleeping_retry(support.SHORT_TIMEOUT):
+    def make_unwritable(self, s, sock):
+        # Data may still move to the peer's buffer after send() first fails,
+        # so fill the send buffer until the socket stays unwritable
+        s.register(sock, selectors.EVENT_WRITE)
+        while s.select(0.1):
             try:
                 while True:
                     sock.send(b'x' * 65536)
             except BlockingIOError:
                 pass
-            with selectors.SelectSelector() as s:
-                s.register(sock, selectors.EVENT_WRITE)
-                if not s.select(0.1):
-                    return
+        s.unregister(sock)
 
     def test_register_not_a_socket(self):
         s = self.make_selector()
@@ -949,7 +948,7 @@ class IOCPSelectorTests(BaseSelectorTestCase, unittest.TestCase):
         # The poll in flight still waits for both events
         s = self.make_selector()
         a, b = self.make_socketpair()
-        self.make_unwritable(a)
+        self.make_unwritable(s, a)
         s.register(a, selectors.EVENT_READ | selectors.EVENT_WRITE)
         self.assertEqual(s.select(0), [])
         s.modify(a, selectors.EVENT_WRITE)
