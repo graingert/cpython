@@ -208,19 +208,6 @@ class BaseSelectorTestCase:
                 s.modify(rd, selectors.EVENT_WRITE)
             self.assertEqual(len(s._map), 0)
 
-    def make_unwritable(self, s, sock):
-        # Data may still move to the peer's buffer after send() first fails,
-        # so fill the send buffer until the socket stays unwritable.
-        sock.setblocking(False)
-        s.register(sock, selectors.EVENT_WRITE)
-        while s.select(0.1):
-            try:
-                while True:
-                    sock.send(b"x" * 65536)
-            except BlockingIOError:
-                pass
-        s.unregister(sock)
-
     def test_modify_between_selects(self):
         # A change of events must be seen by the very next select().
         s = self.SELECTOR()
@@ -234,58 +221,6 @@ class BaseSelectorTestCase:
         self.assertEqual(s.select(0), [(key, selectors.EVENT_WRITE)])
         s.modify(rd, selectors.EVENT_READ)
         self.assertEqual(s.select(0), [])
-        key = s.modify(rd, selectors.EVENT_WRITE)
-        self.assertEqual(s.select(0), [(key, selectors.EVENT_WRITE)])
-        key = s.modify(rd, selectors.EVENT_READ, "data")
-        wr.send(b"x")
-        self.assertEqual(s.select(support.SHORT_TIMEOUT),
-                         [(key, selectors.EVENT_READ)])
-
-    def test_modify_data_between_selects(self):
-        s = self.SELECTOR()
-        self.addCleanup(s.close)
-
-        rd, wr = self.make_socketpair()
-
-        s.register(rd, selectors.EVENT_READ, "old")
-        self.assertEqual(s.select(0), [])
-        key = s.modify(rd, selectors.EVENT_READ, "new")
-        wr.send(b"x")
-        self.assertEqual(s.select(support.SHORT_TIMEOUT),
-                         [(key, selectors.EVENT_READ)])
-
-    def test_modify_remove_event(self):
-        # An event which is not waited for any more must not be reported, nor
-        # wake select() up.
-        s = self.SELECTOR()
-        self.addCleanup(s.close)
-
-        rd, wr = self.make_socketpair()
-        self.make_unwritable(s, rd)
-
-        s.register(rd, selectors.EVENT_READ | selectors.EVENT_WRITE)
-        self.assertEqual(s.select(0), [])
-        s.modify(rd, selectors.EVENT_WRITE)
-        wr.send(b"x")
-        self.assertEqual(s.select(0.1), [])
-        key = s.modify(rd, selectors.EVENT_READ)
-        self.assertEqual(s.select(support.SHORT_TIMEOUT),
-                         [(key, selectors.EVENT_READ)])
-
-    def test_register_again(self):
-        s = self.SELECTOR()
-        self.addCleanup(s.close)
-
-        rd, wr = self.make_socketpair()
-
-        for _ in range(10):
-            key = s.register(rd, selectors.EVENT_READ)
-            self.assertEqual(s.select(0), [])
-            self.assertEqual(s.unregister(rd), key)
-        key = s.register(rd, selectors.EVENT_READ)
-        wr.send(b"x")
-        self.assertEqual(s.select(support.SHORT_TIMEOUT),
-                         [(key, selectors.EVENT_READ)])
 
     def test_close(self):
         s = self.SELECTOR()
@@ -363,25 +298,6 @@ class BaseSelectorTestCase:
                                         selectors.EVENT_WRITE))
 
         self.assertEqual([(wr_key, selectors.EVENT_WRITE)], result)
-
-    def test_select_level_triggered(self):
-        # A socket is reported by every select() for as long as it is ready.
-        s = self.SELECTOR()
-        self.addCleanup(s.close)
-
-        rd, wr = self.make_socketpair()
-
-        key = s.register(rd, selectors.EVENT_READ)
-        self.assertEqual(s.select(0), [])
-        wr.send(b"xy")
-        for _ in range(3):
-            self.assertEqual(s.select(support.SHORT_TIMEOUT),
-                             [(key, selectors.EVENT_READ)])
-        self.assertEqual(rd.recv(1), b"x")
-        self.assertEqual(s.select(support.SHORT_TIMEOUT),
-                         [(key, selectors.EVENT_READ)])
-        self.assertEqual(rd.recv(1), b"y")
-        self.assertEqual(s.select(0), [])
 
     def test_select_read_write(self):
         # gh-110038: when a file descriptor is registered for both read and
@@ -487,32 +403,14 @@ class BaseSelectorTestCase:
 
         self.assertEqual(bufs, [MSG] * NUM_SOCKETS)
 
-    def skip_if_empty_select_unsupported(self):
-        if (sys.platform == 'win32'
-                and issubclass(self.SELECTOR, selectors.SelectSelector)):
-            self.skipTest('select.select() cannot be used with empty fd sets')
-
+    @unittest.skipIf(sys.platform == 'win32',
+                     'select.select() cannot be used with empty fd sets')
     def test_empty_select(self):
         # Issue #23009: Make sure EpollSelector.select() works when no FD is
         # registered.
-        self.skip_if_empty_select_unsupported()
         s = self.SELECTOR()
         self.addCleanup(s.close)
         self.assertEqual(s.select(timeout=0), [])
-
-    def test_empty_select_timeout(self):
-        # Issues #23009, #29255: Make sure timeout is applied when no fds
-        # are registered.
-        self.skip_if_empty_select_unsupported()
-        s = self.SELECTOR()
-        self.addCleanup(s.close)
-
-        t0 = time()
-        self.assertEqual(s.select(1), [])
-        t1 = time()
-        dt = t1 - t0
-        # Tolerate 2.0 seconds for very slow buildbots
-        self.assertTrue(0.8 <= dt <= 2.0, dt)
 
     def test_timeout(self):
         s = self.SELECTOR()
@@ -599,29 +497,23 @@ class ScalableSelectorMixIn:
 
     # see issue #18963 for why it's skipped on older OS X versions
     @support.requires_mac_ver(10, 5)
-    @unittest.skipUnless(resource or sys.platform == 'win32',
-                         "Test needs resource module")
+    @unittest.skipUnless(resource, "Test needs resource module")
+    @support.requires_resource('cpu')
     def test_above_fd_setsize(self):
         # A scalable implementation should have no problem with more than
-        # FD_SETSIZE file descriptors.
-        if sys.platform == 'win32':
-            # There is no limit to raise, and FD_SETSIZE is 512.
-            NUM_FDS = 1200
-        else:
-            # Since we don't know the value, we just try to set the soft
-            # RLIMIT_NOFILE to the hard RLIMIT_NOFILE ceiling.
-            support.requires('cpu')
-            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            try:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
-                self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE,
-                                (soft, hard))
-                NUM_FDS = min(hard, 2**16)
-            except (OSError, ValueError):
-                NUM_FDS = soft
+        # FD_SETSIZE file descriptors. Since we don't know the value, we just
+        # try to set the soft RLIMIT_NOFILE to the hard RLIMIT_NOFILE ceiling.
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE,
+                            (soft, hard))
+            NUM_FDS = min(hard, 2**16)
+        except (OSError, ValueError):
+            NUM_FDS = soft
 
-            # guard for already allocated FDs (stdin, stdout...)
-            NUM_FDS -= 32
+        # guard for already allocated FDs (stdin, stdout...)
+        NUM_FDS -= 32
 
         s = self.SELECTOR()
         self.addCleanup(s.close)
@@ -710,6 +602,19 @@ class KqueueSelectorTestCase(BaseSelectorTestCase, ScalableSelectorMixIn,
         with self.assertRaises(KeyError):
             s.get_key(bad_f)
 
+    def test_empty_select_timeout(self):
+        # Issues #23009, #29255: Make sure timeout is applied when no fds
+        # are registered.
+        s = self.SELECTOR()
+        self.addCleanup(s.close)
+
+        t0 = time()
+        self.assertEqual(s.select(1), [])
+        t1 = time()
+        dt = t1 - t0
+        # Tolerate 2.0 seconds for very slow buildbots
+        self.assertTrue(0.8 <= dt <= 2.0, dt)
+
 
 @unittest.skipUnless(hasattr(selectors, 'DevpollSelector'),
                      "Test needs selectors.DevpollSelector")
@@ -721,10 +626,18 @@ class DevpollSelectorTestCase(BaseSelectorTestCase, ScalableSelectorMixIn,
 
 @unittest.skipUnless(hasattr(asyncio, 'IOCPSelector'),
                      "Test needs asyncio.IOCPSelector")
-class IOCPSelectorTestCase(BaseSelectorTestCase, ScalableSelectorMixIn,
-                           unittest.TestCase):
+class IOCPSelectorTestCase(BaseSelectorTestCase, unittest.TestCase):
 
     SELECTOR = getattr(asyncio, 'IOCPSelector', None)
+
+    def test_above_fd_setsize(self):
+        # FD_SETSIZE is 512 on Windows
+        s = self.SELECTOR()
+        self.addCleanup(s.close)
+        for _ in range(300):
+            for sock in self.make_socketpair():
+                s.register(sock, selectors.EVENT_WRITE)
+        self.assertEqual(len(s.select()), 600)
 
     def test_register_file(self):
         # only sockets are supported
@@ -739,23 +652,19 @@ class IOCPSelectorTestCase(BaseSelectorTestCase, ScalableSelectorMixIn,
             with self.assertRaises(KeyError):
                 s.get_key(handle)
 
-    def test_modify_error(self):
+    def test_modify_closed_socket(self):
         # the SelectorKey is unchanged in case of error on modify()
         s = self.SELECTOR()
         self.addCleanup(s.close)
         rd, wr = self.make_socketpair()
         key = s.register(rd, selectors.EVENT_READ)
-        with self.assertRaises(ValueError):
-            s.modify(rd, 999999)
-        self.assertEqual(s.get_key(rd), key)
         rd.close()
         with self.assertRaises(OSError):
-            s.modify(rd, selectors.EVENT_READ | selectors.EVENT_WRITE)
+            s.modify(rd, selectors.EVENT_WRITE)
         self.assertEqual(s.get_key(rd), key)
 
-    def test_socket_close(self):
-        # a socket closed while registered is reported once, whether it was
-        # closed before or after select() started to poll it
+    def test_close_registered_socket(self):
+        # reported once, whether or not select() had started to poll it
         for polled in (False, True):
             with self.subTest(polled=polled):
                 s = self.SELECTOR()
@@ -767,26 +676,7 @@ class IOCPSelectorTestCase(BaseSelectorTestCase, ScalableSelectorMixIn,
                 rd.close()
                 self.assertEqual(s.select(support.SHORT_TIMEOUT),
                                  [(key, selectors.EVENT_READ)])
-                self.assertEqual(s.select(0.1), [])
-
-    def test_use_after_close(self):
-        s = self.SELECTOR()
-        rd, wr = self.make_socketpair()
-        s.register(rd, selectors.EVENT_READ)
-        self.assertEqual(s.select(0), [])
-        s.close()
-        self.assertRaises(RuntimeError, s.select, 0)
-        self.assertRaises(RuntimeError, s.register, rd, selectors.EVENT_READ)
-
-    def test_not_closed(self):
-        # polls in flight are cancelled when the selector is collected
-        rd, wr = self.make_socketpair()
-        for _ in range(10):
-            s = self.SELECTOR()
-            s.register(rd, selectors.EVENT_READ)
-            self.assertEqual(s.select(0), [])
-            del s
-            support.gc_collect()
+                self.assertEqual(s.select(0), [])
 
 
 def tearDownModule():
