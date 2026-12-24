@@ -2081,7 +2081,8 @@ By default asyncio is configured to use :class:`EventLoop`.
 
    It can also be used without an event loop.  Only sockets can be registered;
    :meth:`~selectors.BaseSelector.register` raises :exc:`OSError` for any other
-   handle.  It is not thread-safe.
+   handle.  It is not thread-safe, and a socket should not be registered with
+   more than one :class:`!IOCPSelector` or :class:`ProactorEventLoop` at a time.
 
    .. availability:: Windows.
 

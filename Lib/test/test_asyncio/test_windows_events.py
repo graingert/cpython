@@ -1032,16 +1032,6 @@ class IOCPSelectorTests(BaseSelectorTestCase, unittest.TestCase):
             self.assertNotEqual(
                 client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR), 0)
 
-    def test_two_selectors(self):
-        a, b = self.make_socketpair()
-        both = [self.make_selector(), self.make_selector()]
-        for s in both:
-            s.register(a, selectors.EVENT_READ)
-            self.assertEqual(s.select(0), [])
-        b.send(b'x')
-        for s in both:
-            self.assertEqual(len(s.select(support.SHORT_TIMEOUT)), 1)
-
     def test_above_fd_setsize(self):
         # More sockets than select.select() accepts, or than one AFD handle
         # is used for

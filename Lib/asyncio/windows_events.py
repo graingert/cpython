@@ -1388,10 +1388,18 @@ class IOCPSelector(selectors._BaseSelectorImpl):
     # selector level triggered.  That is left to the next select(), when the
     # caller has had the chance to use the socket, and so that any number of
     # changes between two calls submits at most one poll per socket.
+    #
+    # Windows does not reliably complete several polls in flight for the same
+    # socket, even on different AFD handles, so a socket should only be
+    # registered with one IOCPSelector or ProactorEventLoop at a time.
 
     def __init__(self):
         super().__init__()
         self._proactor = IocpProactor()
+        # Open an AFD handle now rather than in the first select(), where it
+        # could be given the handle number of a registered socket which was
+        # closed in the meantime, hiding that it was closed.
+        self._proactor._get_afd_group()
         self._states = {}  # fd => _SelectorFd
         # The states that select() must submit a poll for, in order
         self._unarmed = {}  # _SelectorFd => None
