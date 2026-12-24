@@ -1,0 +1,3 @@
+:class:`!asyncio.IOCPSelector` is a new selector for Windows, based on an I/O
+completion port, which is not limited to 512 sockets.  Patch by Thomas
+Grainger.

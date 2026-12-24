@@ -1,4 +1,5 @@
 import os
+import selectors
 import signal
 import socket
 import struct
@@ -22,6 +23,7 @@ from asyncio import windows_utils
 from test import support
 from test.support import os_helper
 from test.support import socket_helper
+from test.test_selectors import BaseSelectorTestCase
 from test.test_asyncio import utils as test_utils
 
 
@@ -866,6 +868,219 @@ class ProactorReadinessTests(WindowsEventsTestCase):
         self.loop.close()
         self.assertEqual(proactor._cache, {})
         self.assertEqual(proactor._afd_groups, [])
+
+
+class IOCPSelectorTests(BaseSelectorTestCase, unittest.TestCase):
+
+    SELECTOR = asyncio.IOCPSelector
+
+    def make_selector(self):
+        s = self.SELECTOR()
+        self.addCleanup(s.close)
+        return s
+
+    def make_socketpair(self):
+        a, b = super().make_socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        return a, b
+
+    def make_unwritable(self, sock):
+        # Data may still move to the peer's buffer after send() first fails
+        for _ in support.sleeping_retry(support.SHORT_TIMEOUT):
+            try:
+                while True:
+                    sock.send(b'x' * 65536)
+            except BlockingIOError:
+                pass
+            with selectors.SelectSelector() as s:
+                s.register(sock, selectors.EVENT_WRITE)
+                if not s.select(0.1):
+                    return
+
+    def test_register_not_a_socket(self):
+        s = self.make_selector()
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        with self.assertRaises(OSError):
+            s.register(msvcrt.get_osfhandle(r), selectors.EVENT_READ)
+        self.assertEqual(len(s.get_map()), 0)
+
+    def test_nothing_registered(self):
+        # Unlike select.select(), this just waits
+        s = self.make_selector()
+        self.assertEqual(s.select(0), [])
+        self.assertEqual(s.select(0.01), [])
+
+    def test_level_triggered(self):
+        s = self.make_selector()
+        a, b = self.make_socketpair()
+        key = s.register(a, selectors.EVENT_READ)
+        self.assertEqual(s.select(0), [])
+        b.send(b'xy')
+        for _ in range(3):
+            self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                             [(key, selectors.EVENT_READ)])
+        a.recv(1)
+        self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                         [(key, selectors.EVENT_READ)])
+        a.recv(1)
+        self.assertEqual(s.select(0), [])
+
+    def test_modify_with_poll_in_flight(self):
+        # Each change must be seen by the next select(), without waiting
+        s = self.make_selector()
+        a, b = self.make_socketpair()
+        s.register(a, selectors.EVENT_READ)
+        self.assertEqual(s.select(0), [])
+        key = s.modify(a, selectors.EVENT_READ | selectors.EVENT_WRITE)
+        self.assertEqual(s.select(0), [(key, selectors.EVENT_WRITE)])
+        s.modify(a, selectors.EVENT_READ)
+        self.assertEqual(s.select(0), [])
+        key = s.modify(a, selectors.EVENT_WRITE)
+        self.assertEqual(s.select(0), [(key, selectors.EVENT_WRITE)])
+        key = s.modify(a, selectors.EVENT_READ, 'data')
+        b.send(b'x')
+        self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                         [(key, selectors.EVENT_READ)])
+
+    def test_modify_narrowed(self):
+        # The poll in flight still waits for both events
+        s = self.make_selector()
+        a, b = self.make_socketpair()
+        self.make_unwritable(a)
+        s.register(a, selectors.EVENT_READ | selectors.EVENT_WRITE)
+        self.assertEqual(s.select(0), [])
+        s.modify(a, selectors.EVENT_WRITE)
+        b.send(b'x')
+        self.assertEqual(s.select(0.1), [])
+        key = s.modify(a, selectors.EVENT_READ)
+        self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                         [(key, selectors.EVENT_READ)])
+
+    def test_modify_data_with_poll_in_flight(self):
+        s = self.make_selector()
+        a, b = self.make_socketpair()
+        s.register(a, selectors.EVENT_READ, 'old')
+        self.assertEqual(s.select(0), [])
+        key = s.modify(a, selectors.EVENT_READ, 'new')
+        self.assertEqual(key.data, 'new')
+        b.send(b'x')
+        self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                         [(key, selectors.EVENT_READ)])
+
+    def test_modify_invalid_events(self):
+        s = self.make_selector()
+        a, b = self.make_socketpair()
+        key = s.register(a, selectors.EVENT_READ)
+        for events in (0, 4):
+            with self.assertRaises(ValueError):
+                s.modify(a, events)
+        self.assertEqual(s.get_key(a), key)
+
+    def test_modify_after_close(self):
+        # A failing modify() leaves the registration as it was
+        s = self.make_selector()
+        a, b = self.make_socketpair()
+        key = s.register(a, selectors.EVENT_READ)
+        a.close()
+        with self.assertRaises(OSError):
+            s.modify(a, selectors.EVENT_READ | selectors.EVENT_WRITE)
+        self.assertEqual(s.get_key(a), key)
+        self.assertEqual(s.unregister(a), key)
+
+    def test_register_again(self):
+        s = self.make_selector()
+        a, b = self.make_socketpair()
+        for _ in range(10):
+            key = s.register(a, selectors.EVENT_READ)
+            self.assertEqual(s.select(0), [])
+            self.assertEqual(s.unregister(a), key)
+        b.send(b'x')
+        self.assertEqual(s.select(0.1), [])
+        key = s.register(a, selectors.EVENT_READ)
+        self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                         [(key, selectors.EVENT_READ)])
+
+    def test_close_socket_while_registered(self):
+        # Reported once, whether or not a poll was in flight
+        for polled in (True, False):
+            with self.subTest(polled=polled):
+                s = self.make_selector()
+                a, b = self.make_socketpair()
+                key = s.register(a, selectors.EVENT_READ)
+                if polled:
+                    self.assertEqual(s.select(0), [])
+                a.close()
+                self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                                 [(key, selectors.EVENT_READ)])
+                self.assertEqual(s.select(0.1), [])
+                self.assertEqual(s.unregister(a), key)
+                self.assertEqual(len(s.get_map()), 0)
+
+    def test_failed_connect(self):
+        s = self.make_selector()
+        with socket.socket() as unused, socket.socket() as client:
+            # Bound but not listening, so that connections are refused
+            unused.bind(('127.0.0.1', 0))
+            client.setblocking(False)
+            client.connect_ex(unused.getsockname())
+            key = s.register(client, selectors.EVENT_WRITE)
+            self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                             [(key, selectors.EVENT_WRITE)])
+            self.assertNotEqual(
+                client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR), 0)
+
+    def test_two_selectors(self):
+        a, b = self.make_socketpair()
+        both = [self.make_selector(), self.make_selector()]
+        for s in both:
+            s.register(a, selectors.EVENT_READ)
+            self.assertEqual(s.select(0), [])
+        b.send(b'x')
+        for s in both:
+            self.assertEqual(len(s.select(support.SHORT_TIMEOUT)), 1)
+
+    def test_above_fd_setsize(self):
+        # More sockets than select.select() accepts, or than one AFD handle
+        # is used for
+        s = self.make_selector()
+        pairs = [self.make_socketpair() for _ in range(300)]
+        for a, b in pairs:
+            s.register(a, selectors.EVENT_READ)
+            s.register(b, selectors.EVENT_READ)
+        self.assertEqual(s.select(0), [])
+        a, b = pairs[-1]
+        a.send(b'x')
+        self.assertEqual(s.select(support.SHORT_TIMEOUT),
+                         [(s.get_key(b), selectors.EVENT_READ)])
+        for pair in pairs:
+            for sock in pair:
+                s.modify(sock, selectors.EVENT_WRITE)
+        self.assertEqual(len(s.select(0)), 600)
+
+    def test_use_after_close(self):
+        s = self.make_selector()
+        a, b = self.make_socketpair()
+        s.register(a, selectors.EVENT_READ)
+        self.assertEqual(s.select(0), [])
+        s.close()
+        s.close()
+        with self.assertRaises(RuntimeError):
+            s.select(0)
+        with self.assertRaises(RuntimeError):
+            s.register(a, selectors.EVENT_READ)
+
+    def test_not_closed(self):
+        # Polls in flight are cancelled when the selector is collected
+        a, b = self.make_socketpair()
+        for _ in range(10):
+            s = self.SELECTOR()
+            s.register(a, selectors.EVENT_READ)
+            self.assertEqual(s.select(0), [])
+            del s
+            support.gc_collect()
 
 
 class ProactorPipeObjectSupportTests(unittest.TestCase):

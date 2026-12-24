@@ -30,7 +30,7 @@ from .log import logger
 
 __all__ = (
     'SelectorEventLoop', 'ProactorEventLoop', 'IocpProactor',
-    'EventLoop',
+    'IOCPSelector', 'EventLoop',
 )
 
 
@@ -46,6 +46,10 @@ CONNECT_PIPE_INIT_DELAY = 0.001
 
 # Maximum delay in seconds for connect_pipe() before retrying to connect
 CONNECT_PIPE_MAX_DELAY = 0.100
+
+# Maximum time in seconds for IOCPSelector to wait on the completion port at
+# once, well within the limit of IocpProactor.select(); it waits repeatedly.
+_MAXIMUM_SELECT_TIMEOUT = 24 * 3600
 
 # Maximum number of AFD polls in flight on one AFD handle.  With N polls on a
 # handle, cancelling any one of them takes about O(N**2) time in the kernel,
@@ -1018,6 +1022,19 @@ class IocpProactor:
         once the returned future is done (completed, failed or cancelled).
         The result of the future is the set of pending events.
         """
+        ov, group = self._start_afd_poll(base_socket, mask)
+
+        def afd_poll_done(fut):
+            self._afd_poll_done(group)
+            on_done(fut)
+
+        fut = self._register(ov, obj, _finish_afd_poll)
+        fut.add_done_callback(afd_poll_done)
+        return fut
+
+    def _start_afd_poll(self, base_socket, mask):
+        # The caller must add the overlapped to the cache, and call
+        # _afd_poll_done(group) once the poll is done.
         self._check_closed()
         group = self._get_afd_group()
         ov = _overlapped.Overlapped(NULL)
@@ -1029,16 +1046,22 @@ class IocpProactor:
         group.size += 1
         if group.size >= self._afd_group_size:
             self._vacant_afd_groups.discard(group)
+        return ov, group
 
-        def afd_poll_done(fut):
-            self._afd_poll_done(group, fut)
-            on_done(fut)
+    def _afd_poll_for_selector(self, state, mask):
+        """Like _afd_poll(), but without an event loop.
 
-        fut = self._register(ov, obj, _finish_afd_poll)
-        fut.add_done_callback(afd_poll_done)
-        return fut
+        Return a _SelectorPoll, which select() returns once it completes,
+        unless it is cancelled first.
+        """
+        ov, group = self._start_afd_poll(state.base_socket, mask)
+        poll = _SelectorPoll(state, ov, group)
+        # Unlike _register(), leave a poll that completed as it was submitted
+        # to be reported by the completion port, like any other.
+        self._cache[ov.address] = (poll, ov, state.fd, _finish_afd_poll)
+        return poll
 
-    def _afd_poll_done(self, group, fut):
+    def _afd_poll_done(self, group):
         # AFD handles are only closed with the proactor, even if a group
         # becomes empty, like Trio and wepoll do.
         group.size -= 1
@@ -1298,6 +1321,218 @@ class IocpProactor:
 
     def __del__(self):
         self.close()
+
+
+class _SelectorPoll:
+    """An AFD poll issued by IOCPSelector.
+
+    IocpProactor uses it like a future, but unlike one it needs no event loop.
+    """
+
+    __slots__ = ('state', 'group', 'ready', 'exception',
+                 '_ov', '_done', '_cancelled')
+
+    def __init__(self, state, ov, group):
+        self.state = state
+        self.group = group
+        self.ready = 0
+        self.exception = None
+        self._ov = ov
+        self._done = False
+        self._cancelled = False
+
+    def done(self):
+        return self._done
+
+    def cancelled(self):
+        return self._cancelled
+
+    def cancel(self):
+        if self._done:
+            return False
+        self._done = self._cancelled = True
+        # The proactor's cache keeps the overlapped alive until the
+        # completion port reports it.
+        ov, self._ov = self._ov, None
+        ov.cancel()
+        return True
+
+    def set_result(self, ready):
+        self.ready = ready
+        self._done = True
+        self._ov = None
+
+    def set_exception(self, exception):
+        self.exception = exception
+        self._done = True
+        self._ov = None
+
+
+@dataclasses.dataclass(slots=True, eq=False)
+class _SelectorFd:
+    """The polling state of one socket registered with IOCPSelector."""
+
+    fd: int
+    base_socket: int
+    poll: _SelectorPoll | None = None  # the poll in flight
+
+
+class IOCPSelector(selectors._BaseSelectorImpl):
+    """Selector for sockets, based on an I/O completion port."""
+
+    # Readiness is polled with IOCTL_AFD_POLL, as for add_reader() and
+    # add_writer() of ProactorEventLoop; see the comments there.
+    #
+    # A poll completes once, but completes straight away if the socket is
+    # already ready, so polling a socket again after reporting it makes the
+    # selector level triggered.  That is left to the next select(), when the
+    # caller has had the chance to use the socket, and so that any number of
+    # changes between two calls submits at most one poll per socket.
+
+    def __init__(self):
+        super().__init__()
+        self._proactor = IocpProactor()
+        self._states = {}  # fd => _SelectorFd
+        # The states that select() must submit a poll for, in order
+        self._unarmed = {}  # _SelectorFd => None
+
+    def register(self, fileobj, events, data=None):
+        self._proactor._check_closed()
+        key = super().register(fileobj, events, data)
+        try:
+            state = _SelectorFd(key.fd, _overlapped.GetBaseSocket(key.fd))
+        except BaseException:
+            super().unregister(fileobj)
+            raise
+        self._states[key.fd] = state
+        self._unarmed[state] = None
+        return key
+
+    def unregister(self, fileobj):
+        key = super().unregister(fileobj)
+        state = self._states.pop(key.fd)
+        self._unarmed.pop(state, None)
+        self._cancel_poll(state)
+        return key
+
+    def modify(self, fileobj, events, data=None):
+        if (not events) or (events & ~(selectors.EVENT_READ
+                                       | selectors.EVENT_WRITE)):
+            raise ValueError("Invalid events: {!r}".format(events))
+        try:
+            key = self._fd_to_key[self._fileobj_lookup(fileobj)]
+        except KeyError:
+            raise KeyError("{!r} is not registered".format(fileobj)) from None
+
+        if events & ~key.events:
+            # If the registered socket was closed, its handle may now belong
+            # to another one: refresh the socket and submit a new poll for
+            # it.  If that fails, the registration is left as it was.
+            state = self._states[key.fd]
+            base_socket = _overlapped.GetBaseSocket(key.fd)
+            self._cancel_poll(state)
+            state.base_socket = base_socket
+            self._unarmed[state] = None
+        # Otherwise the interest narrowed, if it changed at all, and any poll
+        # in flight still covers it.
+
+        key = key._replace(events=events, data=data)
+        self._fd_to_key[key.fd] = key
+        return key
+
+    def select(self, timeout=None):
+        self._proactor._check_closed()
+        deadline = None
+        if timeout is not None:
+            deadline = time.monotonic() + max(timeout, 0)
+
+        while True:
+            ready = []
+            self._submit_polls(ready)
+            if ready:
+                wait = 0
+            elif deadline is None:
+                wait = None
+            else:
+                wait = min(max(deadline - time.monotonic(), 0),
+                           _MAXIMUM_SELECT_TIMEOUT)
+            for poll in self._proactor.select(wait):
+                self._poll_done(poll, ready)
+            if ready:
+                return ready
+            # Either the wait timed out, or the only polls to complete were
+            # cancelled or are of no interest any more.  The latter must be
+            # submitted again before concluding that nothing is ready.
+            if (not self._unarmed and deadline is not None
+                    and time.monotonic() >= deadline):
+                return ready
+
+    def close(self):
+        # This cancels the polls in flight, and waits for the kernel to be
+        # done with them.
+        self._proactor.close()
+        self._states.clear()
+        self._unarmed.clear()
+        super().close()
+
+    def _submit_polls(self, ready):
+        for state in list(self._unarmed):
+            events = self._fd_to_key[state.fd].events
+            mask = 0
+            if events & selectors.EVENT_READ:
+                mask |= _AFD_POLL_READABLE
+            if events & selectors.EVENT_WRITE:
+                mask |= _AFD_POLL_WRITABLE
+            try:
+                state.poll = self._proactor._afd_poll_for_selector(state, mask)
+            except OSError as exc:
+                if exc.winerror not in (ERROR_INVALID_HANDLE, WSAENOTSOCK):
+                    raise
+                self._socket_closed(state, ready)
+            del self._unarmed[state]
+
+    def _cancel_poll(self, state):
+        if state.poll is not None:
+            poll, state.poll = state.poll, None
+            self._proactor._afd_poll_done(poll.group)
+            poll.cancel()
+
+    def _poll_done(self, poll, ready):
+        # Cancelled polls are not reported by the proactor, so this is the
+        # current poll of a socket which is still registered.
+        state = poll.state
+        state.poll = None
+        self._proactor._afd_poll_done(poll.group)
+
+        exc = poll.exception
+        if exc is not None:
+            if exc.winerror in (ERROR_INVALID_HANDLE, WSAENOTSOCK):
+                self._socket_closed(state, ready)
+                return
+            # Let the caller find out from its next I/O call.
+            events = selectors.EVENT_READ | selectors.EVENT_WRITE
+        elif poll.ready & _overlapped.AFD_POLL_LOCAL_CLOSE:
+            self._socket_closed(state, ready)
+            return
+        else:
+            events = 0
+            if poll.ready & _AFD_POLL_READABLE:
+                events |= selectors.EVENT_READ
+            if poll.ready & _AFD_POLL_WRITABLE:
+                events |= selectors.EVENT_WRITE
+
+        self._unarmed[state] = None
+        key = self._fd_to_key[state.fd]
+        events &= key.events
+        if events:
+            ready.append((key, events))
+
+    def _socket_closed(self, state, ready):
+        # The socket was closed without being unregistered.  As with
+        # add_reader(), report it once, so that the caller finds out from its
+        # next I/O call, and stop polling its handle, but keep it registered.
+        key = self._fd_to_key[state.fd]
+        ready.append((key, key.events))
 
 
 class _WindowsSubprocessTransport(base_subprocess.BaseSubprocessTransport):

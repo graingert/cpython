@@ -2069,6 +2069,25 @@ By default asyncio is configured to use :class:`EventLoop`.
    .. availability:: Unix, Windows.
 
 
+.. class:: IOCPSelector
+
+   A :mod:`selector <selectors>` for Windows that waits for sockets to
+   become ready using an I/O completion port.  Unlike
+   :class:`~selectors.SelectSelector`, it is not limited to 512 sockets, and the
+   cost of waiting does not grow with the number of idle sockets::
+
+      loop_factory = lambda: asyncio.SelectorEventLoop(asyncio.IOCPSelector())
+      asyncio.run(main(), loop_factory=loop_factory)
+
+   It can also be used without an event loop.  Only sockets can be registered;
+   :meth:`~selectors.BaseSelector.register` raises :exc:`OSError` for any other
+   handle.  It is not thread-safe.
+
+   .. availability:: Windows.
+
+   .. versionadded:: next
+
+
 .. class:: ProactorEventLoop
 
    A subclass of :class:`AbstractEventLoop` for Windows that uses "I/O Completion Ports" (IOCP).

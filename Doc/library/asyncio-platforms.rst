@@ -51,6 +51,7 @@ All event loops on Windows do not support the following methods:
 
 * :class:`~selectors.SelectSelector` is used to wait on socket events:
   it supports sockets and is limited to 512 sockets.
+  Pass an :class:`IOCPSelector` to the event loop to avoid the limit.
 
 * :meth:`loop.add_reader` and :meth:`loop.add_writer` only accept
   socket handles (e.g. pipe file descriptors are not supported).

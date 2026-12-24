@@ -3226,6 +3226,13 @@ if sys.platform == 'win32':
         def create_event_loop(self):
             return asyncio.SelectorEventLoop()
 
+    class IOCPSelectorEventLoopTests(EventLoopTestsMixin,
+                                     ReaderWriterTestsMixin,
+                                     test_utils.TestCase):
+
+        def create_event_loop(self):
+            return asyncio.SelectorEventLoop(asyncio.IOCPSelector())
+
     class ProactorEventLoopTests(EventLoopTestsMixin,
                                  ReaderWriterTestsMixin,
                                  SubprocessTestsMixin,
