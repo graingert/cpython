@@ -1,0 +1,32 @@
+name: AFD poll mutation check
+on:
+  push:
+    branches: [tmp-afd-poll-mutation-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with: {persist-credentials: false, ref: asyncio-afd-poll-zero-handles}
+    - name: Build
+      shell: cmd
+      run: |
+        if exist PCbuild\build.bat (call PCbuild\build.bat -e -d -p x64) else (call Platforms\Windows\build.bat -e -d -p x64)
+    - name: Test each variant
+      shell: bash
+      run: |
+        f=Lib/asyncio/windows_events.py
+        cp $f orig.py
+        run() {
+          echo "=== VARIANT $1"
+          timeout 300 ./python.bat -m unittest -v test.test_asyncio.test_windows_events.ProactorReadinessTests 2>&1 | tr -d '\r' | grep -E 'afd_poll|^(FAIL|ERROR|OK|FAILED|Ran|AssertionError|TypeError)' || true
+          echo "=== END"
+        }
+        run fixed
+        sed 's/^    if events == mask:/    if True:/' orig.py > $f; cmp -s orig.py $f && exit 1
+        run old-behaviour
+        sed -e 's/^    if events == mask:/    if False:/' -e 's/^    return events & ~_overlapped.AFD_POLL_LOCAL_CLOSE/    return events/' orig.py > $f; cmp -s orig.py $f && exit 1
+        run mio-proposal
