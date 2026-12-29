@@ -1,22 +1,19 @@
-"""Reproduce the ProactorEventLoop.add_reader() busy loop on Windows.
+"""Reproduce the ProactorEventLoop.add_reader() busy loop on Windows 11 26H2.
 
-On Windows 11 26H2, IOCTL_AFD_POLL can succeed with NumberOfHandles == 0 while
-Handles[0].Events holds a pending event.  asyncio then drops the event and
-re-arms the poll, which completes again at once: the reader is never called
-and one core spins.  See https://github.com/tokio-rs/mio/issues/2082
+UDP sockets sharing the mDNS port are registered with add_reader(), then sent
+a few datagrams.  On an affected system the reader is never called for some of
+them, and the event loop uses a whole core while it should be idle.
+See https://github.com/tokio-rs/mio/issues/2082 (reported on 26300.10251).
 
-    python demo.py              try to trigger it for real: needs an affected
-                                Windows build (reported on 26300.10251)
-    python demo.py --simulate   make every poll report NumberOfHandles == 0,
-                                which works on any Windows version
+    python demo.py              ProactorEventLoop: needs CPython 3.16 (main)
+    python demo.py --selector   SelectorEventLoop, for comparison
 
-Needs a CPython main (3.16) build with ProactorEventLoop.add_reader().
 Exit status: 0 = not reproduced, 1 = reproduced, 2 = cannot run.
 """
 
 import argparse
 import asyncio
-import collections
+import platform
 import socket
 import struct
 import sys
@@ -28,46 +25,8 @@ QUERY = (struct.pack("!6H", 0, 0, 1, 0, 0, 0)
          + b"\x05_demo\x04_udp\x05local\x00" + struct.pack("!2H", 12, 1))
 
 
-def instrument(stats, simulate):
-    """Count poll completions, and fake NumberOfHandles == 0 if asked to."""
-    from asyncio import windows_events
-
-    if hasattr(windows_events, "_afd_poll_events"):
-        # With the fix: the handle count reaches Python.
-        original = windows_events._afd_poll_events
-
-        def afd_poll_events(mask, number_of_handles, events):
-            if simulate:
-                number_of_handles = 0
-            stats["polls"] += 1
-            stats["zero_handles"] += not number_of_handles
-            return original(mask, number_of_handles, events)
-
-        windows_events._afd_poll_events = afd_poll_events
-        return "with the fix"
-
-    if hasattr(windows_events, "_finish_afd_poll"):
-        # Without the fix: getresult() returns 0 if NumberOfHandles is 0,
-        # whatever Handles[0].Events is.
-        original = windows_events._finish_afd_poll
-
-        def finish_afd_poll(trans, key, ov):
-            events = original(trans, key, ov)
-            if simulate:
-                events = 0
-            stats["polls"] += 1
-            stats["zero_handles"] += not events
-            return events
-
-        windows_events._finish_afd_poll = finish_afd_poll
-        return "without the fix"
-
-    return None
-
-
 def open_sockets(port):
-    """Bind several UDP sockets to one port, like the mDNS receiver in the
-    mio report: IPv4 wildcard, IPv6 wildcard and the interface addresses."""
+    """Bind the IPv4 and IPv6 wildcards and each IPv4 interface to port."""
     addresses = [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]
     try:
         infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
@@ -78,119 +37,125 @@ def open_sockets(port):
 
     socks = []
     for family, host in addresses:
-        sock = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+        except OSError as exc:
+            print(f"  skipping {host}: {exc}")
+            continue
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.bind((host, port))
-            if family == socket.AF_INET:
-                interface = socket.inet_aton(host)
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
-                                socket.inet_aton(MDNS_GROUP) + interface)
         except OSError as exc:
-            if sock.getsockname()[1] != port:
-                print(f"  skipping {host}: {exc}")
-                sock.close()
-                continue
-            print(f"  {host}: no multicast ({exc})")
+            print(f"  skipping {host}: {exc}")
+            sock.close()
+            continue
+        if family == socket.AF_INET:
+            try:
+                sock.setsockopt(
+                    socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                    socket.inet_aton(MDNS_GROUP) + socket.inet_aton(host))
+            except OSError as exc:
+                print(f"  {host}: no multicast: {exc}")
         sock.setblocking(False)
+        print(f"  listening on {host} port {port}")
         socks.append(sock)
     return socks
 
 
-async def run(port, seconds, stats):
+def recv(sock):
+    """Receive a datagram; return False if there is none."""
+    try:
+        sock.recv(65536)
+    except BlockingIOError:
+        return False
+    except ConnectionResetError:
+        pass  # ICMP port unreachable, on Windows
+    return True
+
+
+async def run(port, seconds):
     loop = asyncio.get_running_loop()
     socks = open_sockets(port)
     if not socks:
         raise SystemExit("could not bind any socket")
+    calls = 0
 
     def reader(sock):
-        stats["reader_calls"] += 1
-        try:
-            sock.recvfrom(65536)
-        except BlockingIOError:
-            stats["spurious"] += 1
-        except ConnectionResetError:
-            pass  # ICMP port unreachable
+        nonlocal calls
+        calls += 1
+        recv(sock)
 
     for sock in socks:
-        print(f"  listening on {sock.getsockname()[:2]}")
         loop.add_reader(sock, reader, sock)
 
-    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    # Keep the multicast query on this machine
-    sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 0)
-    sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
-    try:
-        await asyncio.sleep(0.1)  # let the polls start first
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        # Keep the multicast queries on this machine
+        sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 0)
+        sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+        await asyncio.sleep(0.1)
         for _ in range(5):
-            for target in (MDNS_GROUP, "127.0.0.1"):
+            for target in MDNS_GROUP, "127.0.0.1":
                 try:
                     sender.sendto(QUERY, (target, port))
-                    stats["sent"] += 1
                 except OSError as exc:
                     print(f"  cannot send to {target}: {exc}")
             await asyncio.sleep(0.05)
 
-        # Everything sent was delivered by now, so the loop should be idle.
-        before = stats.copy()
-        cpu, wall = time.process_time(), time.perf_counter()
-        await asyncio.sleep(seconds)
-        cpu = time.process_time() - cpu
-        wall = time.perf_counter() - wall
-    finally:
-        sender.close()
-        for sock in socks:
-            loop.remove_reader(sock)
-            sock.close()
-    idle_rate = (stats["zero_handles"] - before["zero_handles"]) / wall
-    return idle_rate, 100 * cpu / wall
+    # The datagrams were delivered by now, so the loop should be idle
+    await asyncio.sleep(0.2)
+    cpu, wall = time.process_time(), time.perf_counter()
+    await asyncio.sleep(seconds)
+    cpu = time.process_time() - cpu
+    wall = time.perf_counter() - wall
+
+    # Anything still there should have been given to the reader
+    unread = 0
+    for sock in socks:
+        loop.remove_reader(sock)
+        while recv(sock):
+            unread += 1
+        sock.close()
+    return calls, unread, 100 * cpu / wall
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--simulate", action="store_true",
-                        help="fake NumberOfHandles == 0 on every poll")
+    parser.add_argument("--selector", action="store_true",
+                        help="use SelectorEventLoop")
     parser.add_argument("--port", type=int, default=5353)
     parser.add_argument("--seconds", type=float, default=3.0,
                         help="how long to measure for (default: 3)")
     args = parser.parse_args()
 
-    if sys.platform != "win32":
-        print("This demo only runs on Windows.")
+    factory = (asyncio.SelectorEventLoop if args.selector
+               else getattr(asyncio, "ProactorEventLoop", None))
+    if factory is None:
+        print("ProactorEventLoop is only available on Windows")
         return 2
-    stats = collections.Counter()
-    build = instrument(stats, args.simulate)
-    if build is None:
+    print(f"Python {platform.python_version()}, {platform.platform()}, "
+          f"{factory.__name__}")
+    try:
+        with asyncio.Runner(loop_factory=factory) as runner:
+            calls, unread, cpu = runner.run(run(args.port, args.seconds))
+    except NotImplementedError:
         print("This Python has no ProactorEventLoop.add_reader(): "
-              "use a build of CPython main.")
+              "use CPython main")
         return 2
 
-    windows = sys.getwindowsversion()
-    print(f"Python {sys.version.split()[0]} ({build}), "
-          f"Windows build {windows.build}, "
-          f"{'simulated' if args.simulate else 'real'} completions")
-
-    with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
-        idle_rate, cpu = runner.run(run(args.port, args.seconds, stats))
-
-    print(f"datagrams sent:                {stats['sent']}")
-    print(f"reader calls:                  {stats['reader_calls']}"
-          f" ({stats['spurious']} spurious)")
-    print(f"poll completions:              {stats['polls']}")
-    print(f"  with no handles reported:    {stats['zero_handles']}")
-    print(f"while the loop should be idle: {idle_rate:,.0f} of those/s, "
-          f"{cpu:.0f}% of a core")
-
-    if idle_rate > 1000:
-        print("REPRODUCED: the poll is re-armed in a busy loop")
+    print(f"reader calls:         {calls}")
+    print(f"datagrams not read:   {unread}")
+    print(f"CPU use while idle:   {cpu:.0f}% of a core")
+    if unread and cpu > 50:
+        print("REPRODUCED: the reader is not called and the loop spins")
         return 1
-    if stats["zero_handles"]:
-        print("NOT REPRODUCED: polls completed with no handles, "
-              "but did not spin")
-    else:
-        print("NOT REPRODUCED: every poll reported its handle")
+    if not calls:
+        print("INCONCLUSIVE: no datagram was received")
+        return 2
+    print("NOT REPRODUCED")
     return 0
 
 

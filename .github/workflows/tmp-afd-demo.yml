@@ -1,0 +1,30 @@
+name: AFD demo check
+on:
+  push:
+    branches: [tmp-afd-poll-mutation-check]
+permissions:
+  contents: read
+jobs:
+  demo:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with: {persist-credentials: false, ref: asyncio-afd-poll-zero-handles}
+    - uses: actions/checkout@v4
+      with: {persist-credentials: false, path: tmpdemo, sparse-checkout: demo.py, sparse-checkout-cone-mode: false}
+    - name: Build
+      shell: cmd
+      run: |
+        if exist PCbuild\build.bat (call PCbuild\build.bat -e -p x64) else (call Platforms\Windows\build.bat -e -p x64)
+    - name: Demo
+      shell: bash
+      run: |
+        for a in "" "--selector"; do
+          echo "=== DEMO $a"
+          rc=0; timeout 60 ./python.bat tmpdemo/demo.py $a 2>&1 || rc=$?
+          echo "=== EXIT $rc"
+        done
+        echo "=== DEMO shared test"
+        ./python.bat -m unittest -v test.test_asyncio.test_events -k test_udp_sockets_sharing_port 2>&1
+        echo "=== EXIT"
