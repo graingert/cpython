@@ -8,7 +8,6 @@ if sys.platform != 'win32':  # pragma: no cover
 import _overlapped
 import _winapi
 import errno
-import functools
 import math
 import msvcrt
 import selectors
@@ -778,9 +777,8 @@ class ProactorEventLoop(proactor_events.BaseProactorEventLoop):
         return transp
 
 
-def _finish_afd_poll(mask, trans, key, ov):
+def _afd_poll_events(mask, number_of_handles, events):
     """Return the set of events reported by an AFD poll for mask."""
-    number_of_handles, events = ov.getresult()
     if number_of_handles:
         return events
     # A poll can complete without any event, but Windows 11 26H2 was seen
@@ -1070,8 +1068,10 @@ class IocpProactor:
             self._afd_poll_done(group, fut)
             on_done(fut)
 
-        fut = self._register(ov, obj,
-                             functools.partial(_finish_afd_poll, mask))
+        def finish_afd_poll(trans, key, ov):
+            return _afd_poll_events(mask, *ov.getresult())
+
+        fut = self._register(ov, obj, finish_afd_poll)
         fut.add_done_callback(afd_poll_done)
         return fut
 

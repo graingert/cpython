@@ -535,9 +535,8 @@ class ProactorReadinessTests(WindowsEventsTestCase):
         # Complete the poll in flight as if AFD had left these values in
         # its AFD_POLL_INFO buffer.
         mask = self.loop._fd_polls[fd].poll_mask
-        ov = mock.Mock()
-        ov.getresult.return_value = (number_of_handles, events)
-        ready = windows_events._finish_afd_poll(mask, None, None, ov)
+        ready = windows_events._afd_poll_events(
+            mask, number_of_handles, events)
         return self.complete_poll(fd, lambda fut: fut.set_result(ready))
 
     def test_poll_completing_with_event_but_no_handles(self):
@@ -596,20 +595,15 @@ class ProactorReadinessTests(WindowsEventsTestCase):
         self.addCleanup(b.close)
         b.send(b'x')
         proactor = self.loop._proactor
-        results = []
-        finish = windows_events._finish_afd_poll
-
-        def spy(mask, trans, key, ov):
-            results.append(ov.getresult())
-            return finish(mask, trans, key, ov)
-
-        with mock.patch.object(windows_events, '_finish_afd_poll', spy):
+        mask = windows_events._AFD_POLL_READABLE
+        with mock.patch.object(windows_events, '_afd_poll_events',
+                               wraps=windows_events._afd_poll_events) as spy:
             fut = proactor._afd_poll(
-                a, _overlapped.GetBaseSocket(a.fileno()),
-                windows_events._AFD_POLL_READABLE, lambda fut: None)
+                a, _overlapped.GetBaseSocket(a.fileno()), mask,
+                lambda fut: None)
             events = self.loop.run_until_complete(fut)
         self.assertEqual(events, _overlapped.AFD_POLL_RECEIVE)
-        self.assertEqual(results, [(1, _overlapped.AFD_POLL_RECEIVE)])
+        spy.assert_called_once_with(mask, 1, _overlapped.AFD_POLL_RECEIVE)
 
     def test_poll_failing(self):
         # A poll that fails wakes the callbacks, so that they find out from
