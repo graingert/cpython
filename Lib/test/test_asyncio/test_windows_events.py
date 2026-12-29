@@ -531,47 +531,6 @@ class ProactorReadinessTests(WindowsEventsTestCase):
         self.assertTrue(self.loop.remove_writer(a))
         self.assertEqual(self.loop._fd_polls, {})
 
-    def test_afd_poll_events(self):
-        # Windows 11 26H2 can report a pending event with a handle count of
-        # 0.  Dropping it would re-arm the poll in a busy loop:
-        # see https://github.com/tokio-rs/mio/issues/2082
-        RECEIVE = _overlapped.AFD_POLL_RECEIVE
-        LOCAL_CLOSE = _overlapped.AFD_POLL_LOCAL_CLOSE
-        mask = windows_events._AFD_POLL_READABLE
-        for number_of_handles, events, expected in [
-            (1, RECEIVE, RECEIVE),
-            (1, LOCAL_CLOSE, LOCAL_CLOSE),
-            (1, mask, mask),
-            (0, 0, 0),
-            (0, RECEIVE, RECEIVE),
-            # The socket may still be open, so it must still be polled
-            (0, LOCAL_CLOSE, 0),
-            (0, RECEIVE | LOCAL_CLOSE, RECEIVE),
-            # The requested events, left unchanged in the buffer
-            (0, mask, 0),
-        ]:
-            with self.subTest(number_of_handles=number_of_handles,
-                              events=events):
-                self.assertEqual(
-                    windows_events._afd_poll_events(
-                        mask, number_of_handles, events),
-                    expected)
-
-    def test_afd_poll_getresult(self):
-        # What the AFD driver reports for a socket with pending data
-        a, b = socket.socketpair()
-        self.addCleanup(a.close)
-        self.addCleanup(b.close)
-        b.send(b'x')
-        afd = _overlapped.CreateAFDHandle()
-        self.addCleanup(_winapi.CloseHandle, afd)
-
-        ov = _overlapped.Overlapped()
-        ov.AFDPoll(afd, _overlapped.GetBaseSocket(a.fileno()),
-                   windows_events._AFD_POLL_READABLE)
-        self.assertEqual(ov.getresult(True),
-                         (1, _overlapped.AFD_POLL_RECEIVE))
-
     def test_poll_failing(self):
         # A poll that fails wakes the callbacks, so that they find out from
         # their next I/O call, and is re-armed: the socket is still open.

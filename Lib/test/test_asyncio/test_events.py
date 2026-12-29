@@ -3136,6 +3136,60 @@ class ReaderWriterTestsMixin:
         self.assertTrue(self.loop.remove_reader(a))
         self.assertNoFdRegistrations()
 
+    def test_udp_sockets_sharing_port(self):
+        # Several sockets bound to the same port, like an mDNS responder.
+        # On Windows 11 26H2, polling such sockets can report a datagram in
+        # an unusual way, and the reader was never called:
+        # see https://github.com/tokio-rs/mio/issues/2082
+        port = 0
+        socks = []
+        for host in socket_helper.HOST, '':
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(sock.close)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+            sock.setblocking(False)
+            port = sock.getsockname()[1]
+            socks.append(sock)
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sender.close)
+
+        received = []
+        written = []
+
+        def reader(sock):
+            # Read one datagram at a time: the reader must be called again
+            # for those left
+            received.append(sock.recv(100))
+
+        def writer(sock):
+            written.append(sock)
+            self.loop.remove_writer(sock)
+
+        def send(*datagrams):
+            for data in datagrams:
+                sender.sendto(data, (socket_helper.HOST, port))
+
+        # Datagrams received before the sockets are polled
+        send(b'1', b'2')
+        for sock in socks:
+            self.loop.add_reader(sock, reader, sock)
+            self.loop.add_writer(sock, writer, sock)
+        test_utils.run_until(self.loop, lambda: len(received) >= 2)
+        test_utils.run_until(self.loop, lambda: len(written) >= 2)
+
+        # Datagrams received while they are polled
+        send(b'3', b'4')
+        test_utils.run_until(self.loop, lambda: len(received) >= 4)
+
+        # Neither callback is called once there is nothing left to do
+        self.run_briefly()
+        self.assertEqual(received, [b'1', b'2', b'3', b'4'])
+        self.assertCountEqual(written, socks)
+        for sock in socks:
+            self.assertTrue(self.loop.remove_reader(sock))
+        self.assertNoFdRegistrations()
+
     # The following tests are adapted from GH-141834.
 
     def test_add_reader_invalid_argument(self):
