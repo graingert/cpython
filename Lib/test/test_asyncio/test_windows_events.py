@@ -531,6 +531,86 @@ class ProactorReadinessTests(WindowsEventsTestCase):
         self.assertTrue(self.loop.remove_writer(a))
         self.assertEqual(self.loop._fd_polls, {})
 
+    def finish_poll(self, fd, number_of_handles, events):
+        # Complete the poll in flight as if AFD had left these values in
+        # its AFD_POLL_INFO buffer.
+        mask = self.loop._fd_polls[fd].poll_mask
+        ov = mock.Mock()
+        ov.getresult.return_value = (number_of_handles, events)
+        ready = windows_events._finish_afd_poll(mask, None, None, ov)
+        return self.complete_poll(fd, lambda fut: fut.set_result(ready))
+
+    def test_poll_completing_with_event_but_no_handles(self):
+        # Windows 11 26H2 can report an event with NumberOfHandles == 0.
+        # The callback must be woken, or the poll is re-armed in a busy loop:
+        # see https://github.com/tokio-rs/mio/issues/2082
+        for extra in (0, _overlapped.AFD_POLL_LOCAL_CLOSE):
+            with self.subTest(extra=extra):
+                a, b = socket.socketpair()
+                self.addCleanup(a.close)
+                self.addCleanup(b.close)
+                reads, writes = self.register_blocked(a)
+
+                state = self.finish_poll(
+                    a.fileno(), 0, _overlapped.AFD_POLL_RECEIVE | extra)
+                for _ in range(10):
+                    test_utils.run_briefly(self.loop)
+                self.assertEqual((reads, writes), ([None], []))
+                self.assertFalse(state.closed)
+                self.assertIsNotNone(state.future)
+
+                self.assertTrue(self.loop.remove_reader(a))
+                self.assertTrue(self.loop.remove_writer(a))
+                self.assertEqual(self.loop._fd_polls, {})
+
+    def test_poll_completing_with_request_mask_but_no_handles(self):
+        # With NumberOfHandles == 0, the events may be the requested mask,
+        # left unchanged in the buffer.  It includes AFD_POLL_LOCAL_CLOSE,
+        # but the socket is still open and must still be polled.
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        reads, writes = self.register_blocked(a)
+
+        mask = self.loop._fd_polls[a.fileno()].poll_mask
+        self.assertTrue(mask & _overlapped.AFD_POLL_LOCAL_CLOSE)
+        state = self.finish_poll(a.fileno(), 0, mask)
+        for _ in range(10):
+            test_utils.run_briefly(self.loop)
+        self.assertEqual((reads, writes), ([], []))
+        self.assertFalse(state.closed)
+        self.assertIsNotNone(state.future)
+
+        # The socket is still polled
+        b.send(b'x')
+        test_utils.run_until(self.loop, lambda: reads)
+        self.assertEqual(writes, [])
+        self.assertTrue(self.loop.remove_reader(a))
+        self.assertTrue(self.loop.remove_writer(a))
+        self.assertEqual(self.loop._fd_polls, {})
+
+    def test_afd_poll_result(self):
+        # The values that the real AFD driver leaves in the buffer
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        b.send(b'x')
+        proactor = self.loop._proactor
+        results = []
+        finish = windows_events._finish_afd_poll
+
+        def spy(mask, trans, key, ov):
+            results.append(ov.getresult())
+            return finish(mask, trans, key, ov)
+
+        with mock.patch.object(windows_events, '_finish_afd_poll', spy):
+            fut = proactor._afd_poll(
+                a, _overlapped.GetBaseSocket(a.fileno()),
+                windows_events._AFD_POLL_READABLE, lambda fut: None)
+            events = self.loop.run_until_complete(fut)
+        self.assertEqual(events, _overlapped.AFD_POLL_RECEIVE)
+        self.assertEqual(results, [(1, _overlapped.AFD_POLL_RECEIVE)])
+
     def test_poll_failing(self):
         # A poll that fails wakes the callbacks, so that they find out from
         # their next I/O call, and is re-armed: the socket is still open.

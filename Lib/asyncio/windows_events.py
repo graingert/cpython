@@ -8,6 +8,7 @@ if sys.platform != 'win32':  # pragma: no cover
 import _overlapped
 import _winapi
 import errno
+import functools
 import math
 import msvcrt
 import selectors
@@ -777,8 +778,22 @@ class ProactorEventLoop(proactor_events.BaseProactorEventLoop):
         return transp
 
 
-def _finish_afd_poll(trans, key, ov):
-    return ov.getresult()
+def _finish_afd_poll(mask, trans, key, ov):
+    """Return the set of events reported by an AFD poll for mask."""
+    number_of_handles, events = ov.getresult()
+    if number_of_handles:
+        return events
+    # A poll can complete without any event, but Windows 11 26H2 was seen
+    # reporting a pending event along with a handle count of 0.  Ignoring it
+    # would re-arm the poll in a busy loop, without ever waking the callback:
+    # https://github.com/tokio-rs/mio/issues/2082
+    # The buffer is also the input of the request, so the events may just be
+    # the mask it was submitted with.  Never trust AFD_POLL_LOCAL_CLOSE here:
+    # it would stop polling a socket that may well be open, and if it is not,
+    # re-arming the poll finds out.
+    if events == mask:
+        return 0
+    return events & ~_overlapped.AFD_POLL_LOCAL_CLOSE
 
 
 class IocpProactor:
@@ -1055,7 +1070,8 @@ class IocpProactor:
             self._afd_poll_done(group, fut)
             on_done(fut)
 
-        fut = self._register(ov, obj, _finish_afd_poll)
+        fut = self._register(ov, obj,
+                             functools.partial(_finish_afd_poll, mask))
         fut.add_done_callback(afd_poll_done)
         return fut
 

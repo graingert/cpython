@@ -1067,10 +1067,11 @@ _overlapped_Overlapped_getresult_impl(OverlappedObject *self, BOOL wait)
 
             return Py_NewRef(self->read_from_into.result);
         case TYPE_AFD_POLL:
-            if (self->afd_poll.NumberOfHandles < 1) {
-                return PyLong_FromLong(0);
-            }
-            return PyLong_FromUnsignedLong(self->afd_poll.Handles[0].Events);
+            // Handles[0].Events is not always meaningful if NumberOfHandles
+            // is 0: let the caller, which knows the events it asked for,
+            // interpret them.
+            return Py_BuildValue("kk", self->afd_poll.NumberOfHandles,
+                                 self->afd_poll.Handles[0].Events);
         default:
             return PyLong_FromUnsignedLong((unsigned long) transferred);
     }
@@ -1733,14 +1734,15 @@ Start an overlapped poll for readiness events on a socket.
 afd_handle must be a handle returned by CreateAFDHandle(), and
 socket the base service provider handle returned by
 GetBaseSocket().  events is a combination of the AFD_POLL_*
-constants.  getresult() returns the subset of events that are
-pending.
+constants.  getresult() returns a (number_of_handles, events) tuple.
+If number_of_handles is 0, events may be the events argument left
+unchanged rather than the subset of events that are pending.
 [clinic start generated code]*/
 
 static PyObject *
 _overlapped_Overlapped_AFDPoll_impl(OverlappedObject *self, HANDLE AFDHandle,
                                     HANDLE Socket, DWORD Events)
-/*[clinic end generated code: output=5878958f4f612835 input=245b1f24d2a6aa43]*/
+/*[clinic end generated code: output=5878958f4f612835 input=ac10faad91121bc6]*/
 {
     BOOL ret;
     DWORD err;

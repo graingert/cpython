@@ -1064,8 +1064,9 @@ PyDoc_STRVAR(_overlapped_Overlapped_AFDPoll__doc__,
 "afd_handle must be a handle returned by CreateAFDHandle(), and\n"
 "socket the base service provider handle returned by\n"
 "GetBaseSocket().  events is a combination of the AFD_POLL_*\n"
-"constants.  getresult() returns the subset of events that are\n"
-"pending.");
+"constants.  getresult() returns a (number_of_handles, events) tuple.\n"
+"If number_of_handles is 0, events may be the events argument left\n"
+"unchanged rather than the subset of events that are pending.");
 
 #define _OVERLAPPED_OVERLAPPED_AFDPOLL_METHODDEF    \
     {"AFDPoll", _PyCFunction_CAST(_overlapped_Overlapped_AFDPoll), METH_FASTCALL, _overlapped_Overlapped_AFDPoll__doc__},
@@ -1342,4 +1343,4 @@ exit:
 
     return return_value;
 }
-/*[clinic end generated code: output=ad21a49bed277a82 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=14753626b2275d55 input=a9049054013a1b77]*/
